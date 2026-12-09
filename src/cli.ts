@@ -14,9 +14,12 @@ import {daily,repeatability} from "./office/statistics.js";
 import {convert} from "./tape/import.js";
 import {render} from "./office/print.js";
 import {rosterReview} from "./office/inventory.js";
+import {HandoffRegister,ingestHandoffFile,confirmHandoffEvidence} from "./office/handoff.js";
+import {reviewSwaps,publishSwap,verifySwap} from "./office/swap.js";
 
 const options=["--registry","--input","--chunk"];
 const findings=["--family","--protocol","--label"];
+const swapOptions=["--handoff","--report"];
 const commands:Record<string,string[]>={
   convert:["--output"],print:[...findings,"--output"],roster:[],
   intake:[],plan:["--request"],"plan-close":["--request","--output"],"plan-verify":["--request","--report"],
@@ -35,7 +38,13 @@ const commands:Record<string,string[]>={
   changes:["--other"],
   preview:findings,
   publish:[...findings,"--output"],
-  verify:["--report"]
+  verify:["--report"],
+  handoff:[],handoffs:[],
+  "swap-evidence":["--request"],"handoff-evidence":["--request"],
+  swap:swapOptions,attribute:swapOptions,attribution:swapOptions,reconcile:swapOptions,
+  "swap-review":swapOptions,
+  "swap-publish":[...swapOptions,"--output"],"swap-report":[...swapOptions,"--output"],
+  "swap-verify":["--handoff","--report","--legacy"]
 };
 
 const help=[
@@ -68,11 +77,17 @@ const help=[
   "changes --other 来件.log 对照两次完整试验来件",
   "preview --label 名称 [--family 类别] [--protocol 协议]",
   "publish --label 名称 --output 报告.json 签发报告",
-  "verify --report 报告.json 使用原登记和来件复算"
+  "verify --report 报告.json 使用原登记和来件复算",
+  "handoff 查看交接材料（W 换台/U 开箱/X 照片）收件与去重",
+  "swap --input 计量.log --handoff 交接.log [--report 旧报告.json] 换台认定与样机核对",
+  "swap-evidence --input 交接.log --request 证据.json 离线复核交接行与照片摘要",
+  "swap-publish --input 计量.log --handoff 交接.log [--report 旧报告.json] --output 认定.json 签发换台认定",
+  "swap-verify --input 计量.log --handoff 交接.log --report 认定.json [--legacy 旧报告.json] 复算换台认定"
 ].join("\n");
 
 class Args {
   private fields=new Map<string,string>();
+  private repeated=new Map<string,string[]>();
 
   constructor(command:string,words:string[]){
     check(Object.hasOwn(commands,command),"command",0,"未知命令");
@@ -80,9 +95,16 @@ class Args {
     for(let i=0;i<words.length;i+=2){
       const field=words[i];
       const value=words[i+1];
-      check(allowed.includes(field)&&value&&!value.startsWith("--")&&!this.fields.has(field),
+      check(allowed.includes(field)&&value&&!value.startsWith("--")&&
+        (field==="--handoff"||!this.fields.has(field)),
         "option",0,"无效、重复或缺值的参数 "+field);
-      this.fields.set(field,value);
+      if(field==="--handoff"){
+        const list=this.repeated.get(field)??[];
+        list.push(value);
+        this.repeated.set(field,list);
+      }else{
+        this.fields.set(field,value);
+      }
     }
   }
 
@@ -90,6 +112,14 @@ class Args {
     const value=this.fields.get(field);
     check(value,"option",0,"需要参数 "+field);
     return value;
+  }
+
+  optionalValue(field:string){
+    return this.fields.get(field);
+  }
+
+  values(field:string){
+    return this.repeated.get(field)??[];
   }
 
   integer(field:string,min:number,max:number, fallback?:number){
@@ -123,6 +153,69 @@ async function execute(command:string,raw:string[]){
     const file=convert(await loadJson(path,8*1024*1024),registry);
     await saveNew(args.value("--output"),file.tape);
     return {sha256:file.sha256,bytes:file.bytes,tests:file.tests};
+  }
+  const handoffPaths=args.values("--handoff");
+  if(command==="handoff"||command==="handoffs"){
+    const register=new HandoffRegister(registry);
+    const file=await ingestHandoffFile(path,registry,chunk,register,true,0);
+    const summary=register.summary();
+    return {records:summary.records,receipts:summary.receipts,duplicates:summary.duplicates,
+      orphanEvidence:summary.orphanEvidence,files:[file],error:file.error};
+  }
+  if(command==="swap-evidence"||command==="handoff-evidence"){
+    const register=new HandoffRegister(registry);
+    const file=await ingestHandoffFile(path,registry,chunk,register,false,0);
+    const request=await loadJson(args.value("--request"),128_000);
+    return await confirmHandoffEvidence(path,register,file,request);
+  }
+  if(command==="swap"||command==="attribute"||command==="attribution"||
+     command==="reconcile"||command==="swap-review"){
+    check(handoffPaths.length>0,"handoff_missing",0,"换台认定需要 --handoff 交接材料");
+    const input=await ingest(path,registry,chunk,true);
+    const register=new HandoffRegister(registry);
+    for(let i=0;i<handoffPaths.length;i++){
+      await ingestHandoffFile(handoffPaths[i]!,registry,chunk,register,false,i);
+    }
+    const review=reviewSwaps(input,register);
+    const legacyPath=args.optionalValue("--report");
+    let legacyDigest:string|null=null;
+    if(legacyPath){
+      const legacy=await loadJson(legacyPath,8*1024*1024);
+      legacyDigest=verify(input,legacy).digest;
+    }
+    if(command==="reconcile"){
+      return {lab:review.lab,registry:review.registry,tape:review.tape,materials:review.materials,
+        cases:review.cases,reconciliation:review.reconciliation,legacyDigest};
+    }
+    return legacyDigest?{...review,legacy:{digest:legacyDigest}}:review;
+  }
+  if(command==="swap-publish"||command==="swap-report"){
+    check(handoffPaths.length>0,"handoff_missing",0,"签发换台认定需要 --handoff 交接材料");
+    const input=await ingest(path,registry,chunk,true);
+    check(!input.error,"input_partial",input.parsed,"残缺的计量来件不能出具换台认定");
+    const register=new HandoffRegister(registry);
+    for(let i=0;i<handoffPaths.length;i++){
+      await ingestHandoffFile(handoffPaths[i]!,registry,chunk,register,false,i);
+    }
+    const legacyPath=args.optionalValue("--report");
+    const legacy=legacyPath?await loadJson(legacyPath,8*1024*1024):null;
+    const determination=publishSwap(input,register,legacy);
+    await saveNew(args.value("--output"),JSON.stringify(determination,null,2)+"\n");
+    return {published:true,digest:determination.digest,cases:determination.cases.length,
+      confirmed:determination.cases.filter(c=>c.status==="confirmed").length,
+      attributions:determination.attributions.length,blocked:determination.reconciliation.blocked.length};
+  }
+  if(command==="swap-verify"){
+    check(handoffPaths.length>0,"handoff_missing",0,"复算换台认定需要 --handoff 交接材料");
+    const input=await ingest(path,registry,chunk,true);
+    const register=new HandoffRegister(registry);
+    for(let i=0;i<handoffPaths.length;i++){
+      await ingestHandoffFile(handoffPaths[i]!,registry,chunk,register,false,i);
+    }
+    const determination=await loadJson(args.value("--report"),8*1024*1024);
+    const legacyPath=args.optionalValue("--legacy");
+    const legacy=legacyPath?await loadJson(legacyPath,8*1024*1024):undefined;
+    return verifySwap(input,register,determination,legacy);
   }
   const input=await ingest(path,registry,chunk,diagnostics.has(command));
   switch(command){

@@ -15,6 +15,7 @@ export interface Result {
   mwms:number|null;
   rawPoints:number;
   acceptedPoints:number;
+  tickSpan:{first:number;last:number}|null;
   bounds:ReturnType<typeof spread>;
   family:string;
   specimenLabel:string;
@@ -35,7 +36,9 @@ function build(packet:Transaction,registry:Registry):Result{
   const {header,points,comments,end}=packet;
   const assignment=registry.authenticate(header);
   const base={header,end,lines:[header.source,...points.map(p=>p.source),...comments.map(c=>c.source),end]
-    .sort((a,b)=>a.from-b.from),rawPoints:points.length, family:assignment.sample.family,
+    .sort((a,b)=>a.from-b.from),rawPoints:points.length,
+    tickSpan:points.length?{first:points[0]!.tick,last:points.at(-1)!.tick}:null,
+    family:assignment.sample.family,
     specimenLabel:assignment.sample.label};
   if(packet.state==="void"){
     return {...base,state:"void",phases:[],notes:[],mwms:null,acceptedPoints:0,bounds:null};
